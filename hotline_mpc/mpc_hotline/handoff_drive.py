@@ -12,9 +12,10 @@ from __future__ import annotations
 import json
 import os
 
+from .callback_sim import callback_content_sha  # noqa: F401 (re-exported)
 from .handoff import error_code, quota_invariants
 from .net import RpcClient
-from .pki import HOTLINES, NodeContext
+from .pki import CALLBACK, HOTLINES, NodeContext
 
 
 class HandoffOps:
@@ -102,6 +103,85 @@ class HandoffOps:
     def ping(self, station: str) -> dict:
         return self.raw(station, "PING", {}, timeout=2.0)
 
+    # -- callback appointments ------------------------------------------
+    def slot_set(self, station: str, slot_id: str, start: float, end: float,
+                 max_calls: int) -> dict:
+        return self.raw(station, "CALLBACK_SLOT_SET", {
+            "slot_id": slot_id, "start": start, "end": end,
+            "max": max_calls})
+
+    def slots(self, station: str) -> dict:
+        return self.raw(station, "CALLBACK_SLOTS_GET", {})
+
+    def reserve(self, station: str, ticket_id: str, slot_id: str,
+                reservation_id: str | None = None,
+                dest_number: str | None = None) -> dict:
+        params = {"ticket_id": ticket_id, "slot_id": slot_id}
+        if reservation_id is not None:
+            params["reservation_id"] = reservation_id
+        if dest_number is not None:
+            params["dest_number"] = dest_number
+        return self.raw(station, "CALLBACK_RESERVE", params)
+
+    def reschedule(self, station: str, reservation_id: str, slot_id: str,
+                   new_reservation_id: str | None = None) -> dict:
+        params = {"reservation_id": reservation_id, "slot_id": slot_id}
+        if new_reservation_id is not None:
+            params["new_reservation_id"] = new_reservation_id
+        return self.raw(station, "CALLBACK_RESCHEDULE", params)
+
+    def cancel(self, station: str, reservation_id: str) -> dict:
+        return self.raw(station, "CALLBACK_CANCEL",
+                        {"reservation_id": reservation_id})
+
+    def execute_due(self, station: str,
+                    reservation_id: str | None = None,
+                    crash_after_commit=False,
+                    timeout: float = 12.0) -> dict:
+        """``crash_after_commit`` is a drill hook: ``True`` means "die after
+        the durable commit, before replying"; the string ``"lose_reply"``
+        means "the endpoint took the call, but die before recording it"."""
+        params = {}
+        if reservation_id is not None:
+            params["reservation_id"] = reservation_id
+        if crash_after_commit:
+            params["_crash_after_commit"] = crash_after_commit
+        return self.raw(station, "CALLBACK_EXECUTE_DUE", params,
+                        timeout=timeout)
+
+    def resume_callback(self, station: str, reservation_id: str,
+                        timeout: float = 12.0) -> dict:
+        return self.raw(station, "CALLBACK_RESUME",
+                        {"reservation_id": reservation_id}, timeout=timeout)
+
+    def get_reservation(self, station: str, reservation_id: str) -> dict:
+        return self.raw(station, "CALLBACK_GET",
+                        {"reservation_id": reservation_id})
+
+    def callback_status(self, station: str, timeout: float = 12.0) -> dict:
+        return self.raw(station, "CALLBACK_STATUS", {}, timeout=timeout)
+
+    # -- simulated outbound endpoint (X) --------------------------------
+    def endpoint_status(self) -> dict:
+        return self.raw(CALLBACK, "GET_STATUS", {}, timeout=5.0)
+
+    def endpoint_now(self) -> dict:
+        return self.raw(CALLBACK, "GET_STATUS", {}, timeout=5.0)
+
+    def set_endpoint_faults(self, **faults) -> dict:
+        return self.raw(CALLBACK, "SET_FAULTS", faults)
+
+    def clear_endpoint_faults(self) -> dict:
+        return self.raw(CALLBACK, "CLEAR_FAULTS", {})
+
+    def receipts(self, station: str | None = None) -> dict:
+        params = {"station": station} if station else {}
+        return self.raw(CALLBACK, "CALL_RECEIPTS", params)
+
+    def endpoint_query(self, reservation_id: str) -> dict:
+        return self.raw(CALLBACK, "CALL_QUERY",
+                        {"reservation_id": reservation_id})
+
 
 # ----------------------------------------------------------------------
 # Offline / cross-station query aggregation
@@ -115,6 +195,12 @@ def station_state(cluster_dir: str, station: str) -> dict:
 def station_quota_on_disk(cluster_dir: str, station: str) -> dict:
     state = station_state(cluster_dir, station)
     return quota_invariants(state, station)
+
+
+def station_callback_on_disk(cluster_dir: str, station: str) -> dict:
+    from .callback import callback_invariants
+    state = station_state(cluster_dir, station)
+    return callback_invariants(state)
 
 
 def query_ticket_all(cluster_dir: str, ticket_id: str,

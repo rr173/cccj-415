@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import secrets
 
+from .callback import CALLBACK_METHODS, CallbackScheduler
 from .handoff import HANDOFF_METHODS, HandoffManager
 from .net import RpcClient, RpcError, RpcServer
 from .pki import FIELD_MOD, HOTLINES, NodeContext, digest, load_input
@@ -30,14 +31,22 @@ class HotlineNode:
         # Callback work-order handoff flow shares this node's independent
         # persisted state and the same three-station cluster.
         self.handoffs = HandoffManager(ctx, self.store, self.rpc)
+        # Appointment-based callbacks: the station books a slot seat and the
+        # simulated endpoint places the call; work slots stay in handoffs.
+        self.callbacks = CallbackScheduler(ctx, self.store, self.rpc,
+                                          self.handoffs)
+        self.handoffs.callbacks = self.callbacks
         self.server = RpcServer(
             ctx, self.handle,
-            lock_free_methods={"DRIVE_FALLBACK"} | set(HANDOFF_METHODS))
+            lock_free_methods={"DRIVE_FALLBACK"}
+            | set(HANDOFF_METHODS) | set(CALLBACK_METHODS))
 
     # ------------------------------------------------------------------
     def handle(self, peer: str, method: str, params: dict) -> dict:
         if method in HANDOFF_METHODS:
             return self.handoffs.handle(peer, method, params)
+        if method in CALLBACK_METHODS:
+            return self.callbacks.handle(peer, method, params)
         handler = {
             "PING": self._ping,
             "GET_STATUS": self._get_status,
@@ -64,7 +73,12 @@ class HotlineNode:
         return w
 
     def _ping(self, peer, params):
-        return {"node": self.ctx.node_id, "role": "hotline"}
+        reply = {"node": self.ctx.node_id, "role": "hotline"}
+        if self.callbacks is not None:
+            reply["callback_clock"] = (
+                self.store.state.get("callback", {})
+                .get("last_endpoint_now"))
+        return reply
 
     def _get_status(self, peer, params):
         window_id = params.get("window_id")

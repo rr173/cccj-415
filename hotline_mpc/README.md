@@ -1,4 +1,4 @@
-# 热线联盟：小时合计隐私聚合 + 回拨工单跨站交接
+# 热线联盟：小时合计隐私聚合 + 回拨工单交接 + 预约回拨
 
 本仓库包含同一套三家热线节点（A/B/C）上的两条独立业务：
 
@@ -11,9 +11,15 @@
    支持拒绝/撤回/多跳转派，以及断联、写入后回包前重启、确认与撤回相撞
    等故障下的 exactly-once 收敛。**回拨工单不进入小时统计**。
 
-两条业务共用同一批节点进程、同一套 PSK 认证信道和每站独立的持久状态
+1. **预约回拨**（新增）：值班员可为本站正在办理的工单预约一个时段，由独立
+   运行、可重启的模拟外呼端 `X` 到时拨出并出具持久回执，站端按回执更新工单。
+   时段名额与工单原有的在办名额是**两套独立账本**。**小时电话合计不纳入
+   预约与外呼数据**，回报记录也不进统计。
+
+三条业务共用同一批节点进程、同一套 PSK 认证信道和每站独立的持久状态
 （`state.json` + 哈希链 `audit.log`）；交接状态存放在各热线上状态文件的
-`tickets`/`handoffs`/`quota` 段，统计机与主站从不接收也不保存这些数据。
+`tickets`/`handoffs`/`quota` 段，回调状态在其 `callback` 段，外呼端有自己的
+`x/state.json`。统计机与主站从不接收也不保存任何工单/预约/回执数据。
 
 ## 运行
 
@@ -26,8 +32,14 @@ python3 -I run_inspect.py <集群目录>   # 离线单统计机视图检查，�
 # 回拨工单交接（新增）
 python3 -I run_handoff_demo.py    # 可复跑演示：末名额竞争 + 丢回包重启续办（71 项断言）
 python3 -I run_handoff_checks.py  # 交接全规则回归（126 项断言，含真实并发碰撞）
+
+# 预约回拨 + 模拟外呼端（新增）
+python3 -I run_callback_demo.py   # 场景演示：预约/满额改约/到期执行/丢回执续办（73 项断言）
+python3 -I run_callback_checks.py # 回调全规则回归（123 项断言，含真实并发竞争与重启）
+
 python3 -I run_handoff_cli.py <集群目录> init --band 30 --cap A=2,B=3,C=1
-python3 -I run_node.py <集群目录> A      # 另开终端启动 B、C（需要统计时再启动 S1 S2 M）
+python3 -I run_node.py <集群目录> A      # 另开终端启动 B、C、X（需要统计时再启动 S1 S2 M）
+python3 -I run_node.py <集群目录> X      # 独立运行、可重启的模拟外呼端
 python3 -I run_handoff_cli.py <集群目录> quota
 ```
 
@@ -181,6 +193,7 @@ python3 -I run_handoff_cli.py /tmp/cluster init --band 30 --cap A=2,B=3,C=1
 python3 -I run_node.py /tmp/cluster A
 python3 -I run_node.py /tmp/cluster B
 python3 -I run_node.py /tmp/cluster C
+python3 -I run_node.py /tmp/cluster X     # 模拟外呼端：独立进程，可随时重启
 
 # 3) 操作员命令（均经 OPS 身份的 PSK 认证信道，输出 JSON）
 python3 -I run_handoff_cli.py /tmp/cluster create A --id T-001
@@ -203,8 +216,126 @@ request/decision/withdraw/history）；按交接号查询聚合 A/B/C 三个独�
 `NOT_OWNER`、`CONTENT_MISMATCH`）时 CLI 以退出码 1 返回
 `CODE: 说明`，便于脚本判定。
 
+---
+
+# 预约回拨（时段预约 + 模拟外呼端）
+
+每张工单的编号即其唯一合成编号，`dest_number` 只用 `SYN-...` 形式的
+合成号码，**不接任何真实电话系统**。外呼由独立运行的模拟端 `X` 执行，
+它有自己的进程、自己的持久状态（`x/state.json` + 哈希链），重启后回执
+不丢。预约与外呼数据从不进入小时统计（S1/S2/M 的磁盘、审计与离线检视器
+均无任何预约号/回执）。
+
+## 两套名额
+
+| 账本 | 键 | 何时占用 | 何时归还 |
+|---|---|---|---|
+| 在办名额（原有 `quota`） | 工单号 | 建单/接收交接 | 手工完成、交接转移、接通回拨完成 |
+| 时段名额（`callback.slots` 席位） | 时段 | 预约成功即占 1 个 | 未拨出且确定不再拨出的预约取消/过期 |
+
+- 两者**分别计算**：预约不占用在办名额，在办名额满时也不能靠时段空席建单。
+- 每站可配置若干时段：`start`/`end`（UTC epoch 秒，窗口含起点、不含终点）
+  与 `max`（该时段最多回拨数）。也写入 `slots.json`，启动时读回。
+- 每张工单同时最多一笔**有效**预约（`reserved` / `dialing` /
+  `dialing_uncertain` 三种状态算有效）。第二笔预约得到 `CALLBACK_EXISTS`。
+- **一次已经拨出的回拨即用掉该时段一个名额，无论接通与否**：`placed_answered`
+  与 `placed_no_answer` 都计入 `used`，取消这两类得到 `CALLBACK_DISPATCHED`。
+- 取消只对**未拨出**的预约生效（`reserved`），成功后归还该时段名额；工单与
+  在办名额不变。取消是幂等的，且**取消成功后迟到的执行请求不能再拨出**。
+
+## 改约（重排时段）
+
+- 只允许在**原时段开始前**（以模拟端时钟为准）改约；开始后为
+  `RESCHEDULE_TOO_LATE`。
+- 改约原子：在同一把站点锁内检查目标席位、释放旧席位、占用新席位、改绑
+  工单。**目标时段满额时整笔拒绝（`CAPACITY_FULL`），原预约与两个时段的
+  名额保持原样**（绝不出现“只改一边”）。
+- 改约成功后**新预约号唯一有效，旧预约号立即成为终态**
+  （`rescheduled`，带 `superseded_by`）；旧号再改约/取消/执行都是无操作，
+  旧回执也不会作用到新预约。
+
+## 到期执行与回执
+
+- `execute-due` 一次处理本站当前到时的预约（也可按预约号精确执行一个）。
+  “是否到时”**以模拟外呼端接单时间为准**，而非站端本地时钟：站先向端
+  取时，端再在自己的窗口 `[start, end)` 内决定是否接单；端拒绝时返回
+  `OUT_OF_WINDOW` 且**不留回执**（名额可安全归还），若端的时钟仍早于
+  起点则预约保持可拨出。
+- 外呼端回执是唯一权威：`accepted_at`（接单时间）、`dispatched`、`answered`
+  落盘且只写一次。同一预约号最多拨出一次——端按预约号做幂等，重送返回
+  同一回执；同号换内容端与站都拒绝（`CONTENT_MISMATCH`）。
+- **接通**（`paired_answered`）：站端完成工单并归还在办名额；时段名额保持已用。
+  **无人接听**（`placed_no_answer`）：工单继续待办、在办名额保留，可换到
+  稍后的时段再约；旧时段名额仍记为已用（已拨出即消耗）。
+- 预约的可拨/未决状态会**锁住该工单的手工完成与转出**（`CALLBACK_ACTIVE`）；
+  同站其他工单照常办理。预约到期但从未拨出时可结束（`expired`）并归还
+  时段名额，工单仍待办。
+
+## 故障与 exactly-once
+
+- **写入后回包前重启**：站端在拨号前先把预约持久标记为 `dialing`，拿到端
+  回执并结清两个名额后才回包；若此时进程被杀（drill 钩子 `os._exit(137)`），
+  磁盘上的结清结果是权威，重启后按原预约号续办即收敛。留在 `dialing` 的
+  记录在启动时归一为 `dialing_uncertain`（可能已拨出，绝不当作未拨出）。
+- **端断联 / 只查不到回执**（`RECEIPT_LOST`）：`execute-due` 与 `resume` 都
+  不下结论——不取消、不到期、不判“未拨出”，预约与两个名额原样保留；恢复后
+  用**原预约号**继续查清并结清。
+- 模拟端在接单写入后、回包前被杀（站收到的是连接中断）：预约记入
+  `dialing_uncertain`，端重启后回执仍在，站端用原号查询结清。
+- **取消与拨出相撞**：两动作在同一站点锁上串行；拨号先把 `reserved` 改为
+  持久 `dialing` 再出网，因此“取消成功 ⇒ 一定没拨出”，此后到达的执行请求
+  因状态非 `reserved` 而跳过。未决（`dialing_uncertain`）时取消被
+  `DIAL_UNCERTAIN` 拒绝。
+- 重送预约/改约/取消/执行均幂等，不重复占放名额；同号换内容被拒；旧回执
+  只作用于旧预约号，不影响后续新预约。
+
+## 操作与查询入口（真实服务）
+
+```bash
+# 时段配置（UTC epoch 秒，含起点不含终点）
+python3 -I run_handoff_cli.py /tmp/cluster slot-set A SLOT-1 \
+    --start 1700000000 --end 1700003600 --max 3
+python3 -I run_handoff_cli.py /tmp/cluster slots A        # 时段 + 席位占用
+# 预约 / 改约 / 取消
+python3 -I run_handoff_cli.py /tmp/cluster reserve A T-001 SLOT-1 --id RB-1
+python3 -I run_handoff_cli.py /tmp/cluster reschedule A RB-1 SLOT-2 --new-id RB-2
+python3 -I run_handoff_cli.py /tmp/cluster cancel A RB-1
+# 到期执行 / 续办 / 查询
+python3 -I run_handoff_cli.py /tmp/cluster execute-due A [--id RB-1]
+python3 -I run_handoff_cli.py /tmp/cluster resume-callback A RB-1
+python3 -I run_handoff_cli.py /tmp/cluster reservation A RB-1
+python3 -I run_handoff_cli.py /tmp/cluster callbacks A
+# 模拟外呼端：状态 / 可控时钟 / 故障注入 / 实际拨出记录
+python3 -I run_handoff_cli.py /tmp/cluster endpoint --clock 1700000100 \
+    --answered true [--refuse true] [--drop-query RB-1]
+python3 -I run_handoff_cli.py /tmp/cluster receipts [--station A]
+```
+
+`callbacks A` 返回时段列表（`reserved/used/occupied/remaining` 与 UTC 渲染）、
+全部预约（状态、回执、`superseded_by`）、`ticket_bind`、`work_quota` 与
+两个账本的汇总；`receipts` 返回模拟端实际拨出的持久回执与同号换内容的
+拒绝留痕。显式拒绝（`CAPACITY_FULL`、`CALLBACK_EXISTS`、`CONTENT_MISMATCH`、
+`RESCHEDULE_TOO_LATE`、`DIAL_UNCERTAIN`、`CALLBACK_DISPATCHED`、
+`CALLBACK_ACTIVE`、`ENDPOINT_UNAVAILABLE` 等）以退出码 1 + `CODE: 说明` 返回。
+
 ## 可复跑演示与回归
 
+- `run_callback_demo.py`（73 项断言）在真实多进程集群（A/B/C + `X`，并按需
+  启统计机）上演示：时段名额与在办名额分开计算；**可控时钟下重现“目标时段
+  满额”的改约——原预约与两边名额原样保留**；有可拨出预约时该工单被锁而
+  其他工单照办；到期执行接通完成工单并归还工时名额；**已拨出但回包丢失
+  （站端重启）后用原预约号结清两种名额**；**外呼端已写回执后重启，站端查询
+  原号恢复**；无人接听再约；取消后迟到执行不拨出；`RECEIPT_LOST` 时不下
+  结论、恢复后结清；端断联时什么都不做、恢复后按原号拨出；小时合计仍为
+  16 且 S1/S2/M 无任何预约/外呼数据；CLI 子进程入口。
+- `run_callback_checks.py`（123 项断言）额外覆盖：进程内 12 轮**取消×拨出**
+  barrier 真实并发（取消成功必无回执）与 10 轮**改约×抢末席**并发（无半移/
+  超额/双占）；端侧窗口含起点不含终点（起点可拨、恰为终点拒拨且无回执）；
+  端幂等重送/同号换内容拒绝留痕；真实服务 CLI 全命令与退出码；写入后回包前
+  站重启 / 端重启两种恢复；仅预约未拨出时站重启仍保持预约与席位并可再拨出；
+  未决时完成后转出均被 `CALLBACK_ACTIVE` 阻止；过期未拨出的预约结束并归还
+  席位；已取消/已过期/已改约的预约号不能复用作新预约；与交接共存（接收工单
+  预约、锁与归属）；统计共存与审计链。
 - `run_handoff_demo.py`（71 项断言）在真实进程集群上演示题目指定的两个
   关键场景：
   1. 接收站 C 容量=1，用其**最后一个名额**做“C 本地建单 × C 交接
@@ -236,19 +367,27 @@ mpc_hotline/
   pki.py            集群密钥/地址/域参数
   net.py            长度前缀 TCP + 安全信道 RPC（含免锁编排方法防回调死锁）
   state.py          持久化状态、哈希链审计日志、封口验证（审计/落盘加锁）
-  hotline.py        热线节点（= 站点）：秘密分享、掩码协商、降级 z、交接挂载
+  hotline.py        热线节点（= 站点）：秘密分享、掩码协商、降级 z、交接/回调挂载
   handoff.py        回拨工单交接：工单/交接持久状态、名额账本、CAS 状态机、
                     幂等与内容绑定、断联续办与账本对账
+  callback.py       预约回拨：时段席位账本、有效预约、改约原子性、到期执行、
+                    取消/过期、回执结算、断联续办与恢复
+  callback_sim.py   模拟外呼端 X：持久回执、端侧时钟与控制、故障注入、幂等
   handoff_drive.py  操作员侧 RPC 封装与三站查询聚合
   stat.py           统计机：份额接收、聚合、发布纪律
   master.py         主站：封口集合与公证
   inspector.py      离线单机视图检查（结构性 + 卡方均匀性 + 后验论证）
   drill.py          集群生命周期与演练编排
-run_node.py           真实节点服务入口：python3 -I run_node.py <集群> <A|B|C|S1|S2|M>
-run_handoff_cli.py    交接操作/查询 CLI（init/create/request/confirm/reject/
-                      withdraw/resume/complete/ticket/handoff/quota/cap/audit）
-run_handoff_demo.py   题目指定场景的可复跑演示（71 项断言）
+run_node.py           真实节点服务入口：python3 -I run_node.py <集群> <A|B|C|S1|S2|M|X>
+run_handoff_cli.py    交接 + 回调操作/查询 CLI（init/create/request/confirm/
+                      reject/withdraw/resume/complete/ticket/handoff/quota/
+                      cap/audit/slot-set/slots/reserve/reschedule/cancel/
+                      execute-due/resume-callback/reservation/callbacks/
+                      endpoint/receipts）
+run_handoff_demo.py   交接场景可复跑演示（71 项断言）
 run_handoff_checks.py 交接全规则回归（126 项断言）
+run_callback_demo.py  预约回拨场景可复跑演示（73 项断言）
+run_callback_checks.py 回调全规则回归（123 项断言）
 run_drill.py          主故障演练（A=2,B=5,C=9；丙退出；S1 甲第一轮后崩）
 run_extra_checks.py   防篡改与对称崩溃补充测试
 run_inspect.py        独立视图检查 CLI
@@ -297,3 +436,32 @@ run_inspect.py        独立视图检查 CLI
   三站审计哈希链在高并发与重启后仍然有效。
 - 交接流量与小时统计同集群共存：窗口总数仍为 16，S1/S2/M 磁盘与
   离线检视器均不含任何工单/交接数据。
+
+预约回拨（新增，`run_callback_demo.py` 73/73、
+`run_callback_checks.py` 123/123）：
+
+- 每站时段 `[start, end)`（含起点、不含终点）与 `max` 可配置并持久化；
+  预约成功即占该时段一个名额，与工单原有的在办名额分别计算：预约不占
+  工时名额，工时名额满时也不能靠时段空席建单。
+- 每张工单同时最多一笔有效预约；重送同号幂等、同号换内容在站端与模拟
+  端均 `CONTENT_MISMATCH`；一次拨出（无论接通）即用掉该时段名额。
+- 原时段开始前可改约；目标满额时整笔 `CAPACITY_FULL`，原预约与两边名额
+  原样保留（可控时钟复现）；成功后旧预约号 `rescheduled` 失效、新号唯一
+  有效；旧号的重送/改约/执行与旧回执都不影响新预约。
+- 到期执行以模拟端接单时间为准：起点可拨、恰为终点拒拨且不留回执；
+  接通则完成工单并归还在办名额，无人接听则工单待办可再约；同一预约号
+  在端上只产生一笔回执（重送幂等），重复执行不再拨号。
+- 仍有可拨出预约或结果未决时，本站不能手工完成或转出该工单
+  （`CALLBACK_ACTIVE`），其他工单照常办理；未拨出的预约到期可结束
+  （`expired`）并归还时段名额，工单仍待办。
+- 写入后回包前重启（站端 `os._exit(137)`）：磁盘上已结清的两种名额为权威，
+  重启后原号续办收敛；留在 `dialing` 的记录归一为 `dialing_uncertain`。
+- 端断联或回执查询丢失：执行与续办都不下结论（不取消、不到期、不判未
+  拨出），名额保留；恢复后用原预约号查清并结清。端已写回执但回包前被杀，
+  重启后回执仍在、原号可查清。
+- 取消与拨出相撞：12 轮真实并发中取消成功必无回执（拨号先持久置
+  `dialing` 再出网），取消成功后迟到的执行不拨出；未决时取回
+  `DIAL_UNCERTAIN`。取消/执行/改约重送均幂等，不重复占放。
+- 两个账本的占用在真实服务与磁盘上分别可见（`callbacks`/`receipts`），
+  并可与小时统计共存：窗口总数不受影响，S1/S2/M 状态与审计无任何预约/
+  外呼/回执数据。

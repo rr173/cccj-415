@@ -7,9 +7,10 @@ import sys
 import threading
 import time
 
+from .callback_sim import CallbackSimNode
 from .hotline import HotlineNode
 from .master import MasterNode
-from .pki import HOTLINES, STATS, MasterContext, NodeContext
+from .pki import CALLBACK, HOTLINES, STATS, MasterContext, NodeContext
 from .stat import StatNode
 
 
@@ -26,6 +27,8 @@ def main() -> None:
         node = StatNode(NodeContext(cluster_dir, node_id))
     elif node_id == "M":
         node = MasterNode(MasterContext(cluster_dir))
+    elif node_id == CALLBACK:
+        node = CallbackSimNode(NodeContext(cluster_dir, CALLBACK))
     else:
         print(f"unknown node {node_id}", file=sys.stderr)
         sys.exit(2)

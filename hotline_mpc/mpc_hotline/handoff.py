@@ -105,6 +105,7 @@ E_BAD_STATE = "BAD_STATE"
 E_PENDING = "HANDOFF_PENDING"
 E_TERMINAL = "HANDOFF_TERMINAL"
 E_BAD_PARAMS = "BAD_PARAMS"
+E_CALLBACK_ACTIVE = "CALLBACK_ACTIVE"
 
 
 def make_error(code: str, message: str) -> RpcError:
@@ -112,8 +113,13 @@ def make_error(code: str, message: str) -> RpcError:
 
 
 def error_code(error: str | None) -> str | None:
+    """First error code in the message (server errors may nest one)."""
     if not error:
         return None
+    for piece in error.split(":"):
+        code = piece.strip()
+        if code and " " not in code:
+            return code
     return error.split(":", 1)[0].strip() or None
 
 
@@ -187,6 +193,9 @@ class HandoffManager:
         self.store = store
         self.rpc = rpc
         self.lock = threading.RLock()
+        # Set by HotlineNode once the callback scheduler exists; directly
+        # constructed managers (tests) simply have no callbacks attached.
+        self.callbacks = None
 
         state = store.state
         state.setdefault("tickets", {})
@@ -297,6 +306,24 @@ class HandoffManager:
         if peer != "OPS":
             raise make_error(E_BAD_PEER,
                             f"operator command requires OPS channel, got {peer}")
+
+    def _check_callback_blocks_locked(self, t: dict, action: str) -> None:
+        """A ticket whose callback can still dial / is undecided is locked.
+
+        Other tickets on the same station are unaffected.
+        """
+        if self.callbacks is None:
+            return
+        tid = t["ticket_id"]
+        reason = self.callbacks.blocking_reason_locked(tid)
+        if reason is not None:
+            self._audit("TICKET_BLOCKED_BY_CALLBACK", {
+                "ticket_id": tid, "action": action, "reason": reason})
+            raise make_error(
+                E_CALLBACK_ACTIVE,
+                f"cannot {action} ticket {tid}: {reason}. Wait for the "
+                f"call to be placed and its result known (or cancel an "
+                f"undialled reservation); other tickets are unaffected")
 
     def _require_hotline_peer(self, peer: str) -> str:
         if peer not in HOTLINES:
@@ -469,6 +496,7 @@ class HandoffManager:
                     f"ticket {tid} has an unfinished handoff "
                     f"{t.get('active_handoff')}; origin cannot complete it "
                     f"until the outcome is known")
+            self._check_callback_blocks_locked(t, "complete")
             if t.get("status") not in ("open", "active"):
                 raise make_error(E_BAD_STATE,
                                  f"ticket {tid} status={t.get('status')} "
@@ -576,6 +604,7 @@ class HandoffManager:
                         E_PENDING,
                         f"ticket {tid} already has an unfinished handoff "
                         f"{t.get('active_handoff')}; one at a time")
+                self._check_callback_blocks_locked(t, "hand off")
                 if t.get("status") not in ("open", "active"):
                     raise make_error(E_BAD_STATE,
                                      f"ticket {tid} status={t.get('status')} "

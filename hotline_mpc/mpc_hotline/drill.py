@@ -40,7 +40,18 @@ class Cluster:
             self.start_node(node_id)
         self.wait_ready(nodes)
 
+    def reap(self, node_id: str) -> None:
+        """Drop a dead process entry so a restart can bind its port."""
+        proc = self.procs.pop(node_id, None)
+        if proc is not None:
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:  # noqa: BLE001 - still running is not expected
+                pass
+
     def start_node(self, node_id: str) -> None:
+        if node_id not in self.procs:
+            self.reap(node_id)
         log = open(os.path.join(self.dir, f"{node_id.lower()}.out"), "a")
         project = os.path.dirname(HERE)
         launcher = (

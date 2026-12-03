@@ -20,7 +20,11 @@ MASTER = "M"
 # OPS is the test/operations driver identity; it never hosts a server and
 # holds no protocol secrets beyond pairwise channel keys.
 OPS = "OPS"
-ALL_NODES = HOTLINES + STATS + [MASTER, OPS]
+# X is the independently runnable simulated outbound-call endpoint.  It
+# keeps its own durable receipt log and is never touched by the hourly
+# statistics pipeline.  Appended last so existing node addresses stay put.
+CALLBACK = "X"
+ALL_NODES = HOTLINES + STATS + [MASTER, OPS, CALLBACK]
 # Each cluster instance is isolated in its own directory and gets an
 # explicit port band, so parallel drills never collide.
 BASE_PORT = 47000

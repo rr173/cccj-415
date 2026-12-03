@@ -142,6 +142,71 @@ def main(argv: list[str] | None = None) -> int:
     p_ping = sub.add_parser("ping", help="ping a live node")
     p_ping.add_argument("station", choices=HOTLINES)
 
+    p_cbslot = sub.add_parser(
+        "slot-set", help="configure a callback appointment slot (UTC epoch)")
+    p_cbslot.add_argument("station", choices=HOTLINES)
+    p_cbslot.add_argument("slot_id")
+    p_cbslot.add_argument("--start", required=True, type=float,
+                          help="UTC epoch seconds, inclusive")
+    p_cbslot.add_argument("--end", required=True, type=float,
+                          help="UTC epoch seconds, exclusive")
+    p_cbslot.add_argument("--max", required=True, type=int, dest="max_calls")
+
+    p_cbslots = sub.add_parser("slots", help="show callback slots/seats")
+    p_cbslots.add_argument("station", choices=HOTLINES)
+
+    p_cbres = sub.add_parser("reserve", help="book a callback appointment")
+    p_cbres.add_argument("station", choices=HOTLINES)
+    p_cbres.add_argument("ticket_id")
+    p_cbres.add_argument("slot_id")
+    p_cbres.add_argument("--id", dest="reservation_id")
+    p_cbres.add_argument("--dest", dest="dest_number",
+                         help="synthetic destination number (no real phone)")
+
+    p_cbresch = sub.add_parser("reschedule", help="move a reservation")
+    p_cbresch.add_argument("station", choices=HOTLINES)
+    p_cbresch.add_argument("reservation_id")
+    p_cbresch.add_argument("slot_id")
+    p_cbresch.add_argument("--new-id", dest="new_reservation_id")
+
+    p_cbcancel = sub.add_parser("cancel", help="cancel an undialled booking")
+    p_cbcancel.add_argument("station", choices=HOTLINES)
+    p_cbcancel.add_argument("reservation_id")
+
+    p_cbex = sub.add_parser("execute-due",
+                           help="place all currently due callbacks")
+    p_cbex.add_argument("station", choices=HOTLINES)
+    p_cbex.add_argument("--id", dest="reservation_id")
+
+    p_cbresume = sub.add_parser(
+        "resume-callback", help="settle one reservation by its original id")
+    p_cbresume.add_argument("station", choices=HOTLINES)
+    p_cbresume.add_argument("reservation_id")
+
+    p_cbresv = sub.add_parser("reservation", help="query one reservation")
+    p_cbresv.add_argument("station", choices=HOTLINES)
+    p_cbresv.add_argument("reservation_id")
+
+    p_cbstatus = sub.add_parser(
+        "callbacks", help="station view: slots, reservations, both ledgers")
+    p_cbstatus.add_argument("station", choices=HOTLINES)
+
+    p_ep = sub.add_parser("endpoint", help="simulated endpoint status")
+    p_ep.add_argument("--clock", type=float,
+                      help="pin the endpoint clock (UTC epoch)")
+    p_ep.add_argument("--answered", type=lambda x: x.lower() == "true",
+                      choices=[True, False])
+    p_ep.add_argument("--refuse", type=lambda x: x.lower() == "true",
+                      choices=[True, False], dest="refuse_submit")
+    p_ep.add_argument("--drop-query", dest="drop_query",
+                      help="comma-separated reservation ids whose receipt "
+                           "query answers 'lost'")
+    p_ep.add_argument("--clear", action="store_true",
+                      help="clear all simulated faults/clock override")
+
+    p_rc = sub.add_parser("receipts", help="simulated endpoint receipts")
+    p_rc.add_argument("--station", choices=HOTLINES)
+
     args = parser.parse_args(argv)
     cluster = os.path.abspath(args.cluster)
 
@@ -234,6 +299,57 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "complete":
         return run(ops.complete(args.station, args.ticket_id))
+
+    if args.command == "slot-set":
+        return run(ops.slot_set(args.station, args.slot_id, args.start,
+                                args.end, args.max_calls))
+
+    if args.command == "slots":
+        return run(ops.slots(args.station))
+
+    if args.command == "reserve":
+        return run(ops.reserve(args.station, args.ticket_id, args.slot_id,
+                               args.reservation_id, args.dest_number))
+
+    if args.command == "reschedule":
+        return run(ops.reschedule(args.station, args.reservation_id,
+                                  args.slot_id, args.new_reservation_id))
+
+    if args.command == "cancel":
+        return run(ops.cancel(args.station, args.reservation_id))
+
+    if args.command == "execute-due":
+        return run(ops.execute_due(args.station, args.reservation_id))
+
+    if args.command == "resume-callback":
+        return run(ops.resume_callback(args.station, args.reservation_id))
+
+    if args.command == "reservation":
+        return run(ops.get_reservation(args.station, args.reservation_id))
+
+    if args.command == "callbacks":
+        return run(ops.callback_status(args.station))
+
+    if args.command == "endpoint":
+        if args.clear:
+            return run(ops.clear_endpoint_faults())
+        params = {}
+        if args.clock is not None:
+            params["clock"] = args.clock
+        if args.answered is not None:
+            params["answered"] = args.answered
+        if args.refuse_submit is not None:
+            params["refuse_submit"] = args.refuse_submit
+        if args.drop_query is not None:
+            params["drop_query"] = [x.strip()
+                                    for x in args.drop_query.split(",")
+                                    if x.strip()]
+        if params:
+            return run(ops.set_endpoint_faults(**params))
+        return run(ops.endpoint_status())
+
+    if args.command == "receipts":
+        return run(ops.receipts(args.station))
 
     parser.error(f"unhandled command {args.command}")
     return 2
