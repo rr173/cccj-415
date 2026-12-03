@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import secrets
 
+from .handoff import HANDOFF_METHODS, HandoffManager
 from .net import RpcClient, RpcError, RpcServer
 from .pki import FIELD_MOD, HOTLINES, NodeContext, digest, load_input
 from .state import NodeStore, modp, verify_seal
@@ -26,20 +27,17 @@ class HotlineNode:
         self.ctx = ctx
         self.store = NodeStore(ctx.state_dir)
         self.rpc = RpcClient(ctx)
+        # Callback work-order handoff flow shares this node's independent
+        # persisted state and the same three-station cluster.
+        self.handoffs = HandoffManager(ctx, self.store, self.rpc)
         self.server = RpcServer(
-            ctx, self.handle, lock_free_methods={"DRIVE_FALLBACK"})
+            ctx, self.handle,
+            lock_free_methods={"DRIVE_FALLBACK"} | set(HANDOFF_METHODS))
 
     # ------------------------------------------------------------------
-    def _window(self, window_id: str) -> dict:
-        w = self.store.window(window_id)
-        w.setdefault("shares", {})        # stat id -> share value
-        w.setdefault("sent", {})          # stat id -> "delivered"|"pending"
-        w.setdefault("seals", [])
-        w.setdefault("masks", {})         # "A-B" -> mask held by this node
-        w.setdefault("fallback", {})      # dead stat id -> z value
-        return w
-
     def handle(self, peer: str, method: str, params: dict) -> dict:
+        if method in HANDOFF_METHODS:
+            return self.handoffs.handle(peer, method, params)
         handler = {
             "PING": self._ping,
             "GET_STATUS": self._get_status,
@@ -54,6 +52,16 @@ class HotlineNode:
         if handler is None:
             raise RpcError(f"unknown method {method}")
         return handler(peer, params)
+
+    # ------------------------------------------------------------------
+    def _window(self, window_id: str) -> dict:
+        w = self.store.window(window_id)
+        w.setdefault("shares", {})        # stat id -> share value
+        w.setdefault("sent", {})          # stat id -> "delivered"|"pending"
+        w.setdefault("seals", [])
+        w.setdefault("masks", {})         # "A-B" -> mask held by this node
+        w.setdefault("fallback", {})      # dead stat id -> z value
+        return w
 
     def _ping(self, peer, params):
         return {"node": self.ctx.node_id, "role": "hotline"}

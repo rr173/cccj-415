@@ -136,6 +136,8 @@ class RpcServer:
                     except RpcError as exc:
                         reply = {"ok": False, "error": str(exc)}
                     except Exception as exc:  # pragma: no cover - defensive
+                        import traceback
+                        traceback.print_exc()
                         reply = {"ok": False, "error": f"server: {exc}"}
                 else:
                     with self._lock:
@@ -147,6 +149,8 @@ class RpcServer:
                         except RpcError as exc:
                             reply = {"ok": False, "error": str(exc)}
                         except Exception as exc:  # pragma: no cover - defensive
+                            import traceback
+                            traceback.print_exc()
                             reply = {"ok": False, "error": f"server: {exc}"}
                 _send_frame(conn, self.ctx.channel(peer_id).seal(reply))
         except (OSError, ConnectionError, ValueError):
