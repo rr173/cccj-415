@@ -397,6 +397,13 @@ class CallbackScheduler:
             raise make_error("BAD_STATE",
                              f"ticket {tid} status={t.get('status')} "
                              f"cannot book a callback")
+        merges = getattr(self.handoffs, "merges", None)
+        if merges is not None:
+            reason = merges.blocking_reason_locked(tid)
+            if reason is not None:
+                raise make_error(
+                    E_PENDING_HANDOFF,
+                    f"ticket {tid} cannot book a callback: {reason}")
         return t
 
     # ------------------------------------------------------------------
@@ -572,8 +579,11 @@ class CallbackScheduler:
                         "slot": self._seats_locked(existing["slot_id"]),
                         "quota": self.handoffs._quota_snapshot_locked(),
                         "idempotent": True}
-            slot = self._slot_or_error(slot_id)
+            # Ticket eligibility (including an undecided merge freeze) is
+            # checked before any slot lookup, so a frozen ticket is refused
+            # with the merge reason rather than an unrelated slot error.
             t = self._ticket_for_booking_locked(tid)
+            slot = self._slot_or_error(slot_id)
             if self._effective_rid_locked(tid) is not None:
                 raise make_error(
                     E_CALLBACK_EXISTS,

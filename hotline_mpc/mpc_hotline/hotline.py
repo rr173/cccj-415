@@ -18,6 +18,7 @@ import secrets
 
 from .callback import CALLBACK_METHODS, CallbackScheduler
 from .handoff import HANDOFF_METHODS, HandoffManager
+from .merge import MERGE_METHODS, MergeManager
 from .net import RpcClient, RpcError, RpcServer
 from .pki import FIELD_MOD, HOTLINES, NodeContext, digest, load_input
 from .state import NodeStore, modp, verify_seal
@@ -36,10 +37,16 @@ class HotlineNode:
         self.callbacks = CallbackScheduler(ctx, self.store, self.rpc,
                                           self.handoffs)
         self.handoffs.callbacks = self.callbacks
+        # One appeal may have been opened as several tickets at different
+        # stations; the merge manager folds them into a single master
+        # ticket while keeping every original id resolvable.
+        self.merges = MergeManager(ctx, self.store, self.rpc, self.handoffs)
+        self.handoffs.merges = self.merges
         self.server = RpcServer(
             ctx, self.handle,
             lock_free_methods={"DRIVE_FALLBACK"}
-            | set(HANDOFF_METHODS) | set(CALLBACK_METHODS))
+            | set(HANDOFF_METHODS) | set(CALLBACK_METHODS)
+            | set(MERGE_METHODS))
 
     # ------------------------------------------------------------------
     def handle(self, peer: str, method: str, params: dict) -> dict:
@@ -47,6 +54,8 @@ class HotlineNode:
             return self.handoffs.handle(peer, method, params)
         if method in CALLBACK_METHODS:
             return self.callbacks.handle(peer, method, params)
+        if method in MERGE_METHODS:
+            return self.merges.handle(peer, method, params)
         handler = {
             "PING": self._ping,
             "GET_STATUS": self._get_status,

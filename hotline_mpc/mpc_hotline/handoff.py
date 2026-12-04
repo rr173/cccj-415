@@ -106,6 +106,7 @@ E_PENDING = "HANDOFF_PENDING"
 E_TERMINAL = "HANDOFF_TERMINAL"
 E_BAD_PARAMS = "BAD_PARAMS"
 E_CALLBACK_ACTIVE = "CALLBACK_ACTIVE"
+E_MERGE_PENDING = "MERGE_PENDING"
 
 
 def make_error(code: str, message: str) -> RpcError:
@@ -196,6 +197,8 @@ class HandoffManager:
         # Set by HotlineNode once the callback scheduler exists; directly
         # constructed managers (tests) simply have no callbacks attached.
         self.callbacks = None
+        # Likewise for the multi-ticket merge coordinator (merge.py).
+        self.merges = None
 
         state = store.state
         state.setdefault("tickets", {})
@@ -265,6 +268,12 @@ class HandoffManager:
             "created_at": t.get("created_at"),
             "completed_at": t.get("completed_at"),
             "transferred_to": t.get("transferred_to"),
+            # Merge pointers are part of every ticket view so an original
+            # number always answers "which master now, which ids came in".
+            "root_id": t.get("root_id", t["ticket_id"]),
+            "merged_into": t.get("merged_into"),
+            "merged_ids": list(t.get("merged_ids", [])),
+            "merge_ids": list(t.get("merge_ids", [])),
         }
 
     def _public_ho(self, ho: dict | None) -> dict | None:
@@ -306,6 +315,21 @@ class HandoffManager:
         if peer != "OPS":
             raise make_error(E_BAD_PEER,
                             f"operator command requires OPS channel, got {peer}")
+
+    def _check_merge_blocks_locked(self, t: dict, action: str) -> None:
+        """A ticket claimed by an undecided unsettled merge is frozen."""
+        if self.merges is None:
+            return
+        reason = self.merges.blocking_reason_locked(t["ticket_id"])
+        if reason is not None:
+            self._audit("TICKET_BLOCKED_BY_MERGE", {
+                "ticket_id": t["ticket_id"], "action": action,
+                "reason": reason})
+            raise make_error(
+                E_MERGE_PENDING,
+                f"cannot {action} ticket {t['ticket_id']}: {reason}. "
+                f"Resume the merge with its original id once every station "
+                f"is reachable; other tickets are unaffected")
 
     def _check_callback_blocks_locked(self, t: dict, action: str) -> None:
         """A ticket whose callback can still dial / is undecided is locked.
@@ -497,6 +521,7 @@ class HandoffManager:
                     f"{t.get('active_handoff')}; origin cannot complete it "
                     f"until the outcome is known")
             self._check_callback_blocks_locked(t, "complete")
+            self._check_merge_blocks_locked(t, "complete")
             if t.get("status") not in ("open", "active"):
                 raise make_error(E_BAD_STATE,
                                  f"ticket {tid} status={t.get('status')} "
@@ -605,6 +630,7 @@ class HandoffManager:
                         f"ticket {tid} already has an unfinished handoff "
                         f"{t.get('active_handoff')}; one at a time")
                 self._check_callback_blocks_locked(t, "hand off")
+                self._check_merge_blocks_locked(t, "hand off")
                 if t.get("status") not in ("open", "active"):
                     raise make_error(E_BAD_STATE,
                                      f"ticket {tid} status={t.get('status')} "

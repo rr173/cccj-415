@@ -43,9 +43,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mpc_hotline.handoff import write_capacity_file
-from mpc_hotline.handoff_drive import (HandoffOps, query_handoff_all,
-                                        query_ticket_all,
-                                        summarize_handoff_views)
+from mpc_hotline.handoff_drive import (HandoffOps, merge_ticket_all,
+                                        merge_ticket_resolve,
+                                        query_handoff_all, query_ticket_all,
+                                        summarize_handoff_views,
+                                        summarize_merge_views)
 from mpc_hotline.pki import HOTLINES, setup_pki
 from mpc_hotline.state import NodeStore
 
@@ -141,6 +143,35 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ping = sub.add_parser("ping", help="ping a live node")
     p_ping.add_argument("station", choices=HOTLINES)
+
+    p_merge = sub.add_parser(
+        "merge", help="merge tickets into one designated master ticket")
+    p_merge.add_argument("station", choices=HOTLINES,
+                         help="current station of the master ticket")
+    p_merge.add_argument("master_id", help="ticket id to keep")
+    p_merge.add_argument(
+        "--ticket", dest="participants", action="append", required=True,
+        metavar="TICKET@STATION",
+        help="participant as TICKET@STATION (repeat; include the master)")
+    p_merge.add_argument("--id", dest="merge_id",
+                         help="merge id (default: generated)")
+    p_merge.add_argument("--crash-after-commit", action="store_true",
+                         help="drill: die after the durable commit, "
+                              "before the commit reaches other stations")
+
+    p_mres = sub.add_parser("merge-resume",
+                           help="settle one merge by its original id")
+    p_mres.add_argument("station", choices=HOTLINES)
+    p_mres.add_argument("merge_id")
+
+    p_mstat = sub.add_parser("merge-status", help="query a merge id")
+    p_mstat.add_argument("merge_id")
+    p_mstat.add_argument("--station", choices=HOTLINES)
+
+    p_mt = sub.add_parser("merged",
+                         help="resolve an original ticket number to its "
+                              "master and full member set")
+    p_mt.add_argument("ticket_id")
 
     p_cbslot = sub.add_parser(
         "slot-set", help="configure a callback appointment slot (UTC epoch)")
@@ -299,6 +330,38 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "complete":
         return run(ops.complete(args.station, args.ticket_id))
+
+    if args.command == "merge":
+        participants = []
+        for item in args.participants:
+            tid, sep, st = item.rpartition("@")
+            if not sep or not tid or not st:
+                return fail("BAD_PARAMS",
+                            f"participant {item!r} must be TICKET@STATION")
+            participants.append([tid, st.upper()])
+        return run(ops.merge_submit(
+            args.station, args.master_id, participants,
+            args.merge_id, "crash_after_commit"
+            if args.crash_after_commit else None))
+
+    if args.command == "merge-resume":
+        return run(ops.merge_resume(args.station, args.merge_id))
+
+    if args.command == "merge-status":
+        if args.station:
+            return run(ops.merge_status(args.station, args.merge_id))
+        views = {}
+        for s in HOTLINES:
+            views[s] = ops.merge_status(s, args.merge_id)
+        summary = summarize_merge_views(views)
+        emit({"merge_id": args.merge_id, "summary": summary,
+              "views": views})
+        return 0 if summary["outcome"] else 1
+
+    if args.command == "merged":
+        resolved = merge_ticket_resolve(cluster, args.ticket_id)
+        emit(resolved)
+        return 0 if not resolved["pending"] else 1
 
     if args.command == "slot-set":
         return run(ops.slot_set(args.station, args.slot_id, args.start,
